@@ -1,1 +1,305 @@
+name: Guardian Client Builder
 
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL download ZIP source Guardian (dari release guardian-input-*)"
+        required: true
+
+      tag:
+        description: "Tag build — nama release APK jadi apk-<tag>"
+        required: true
+
+      build_type:
+        description: "release / debug"
+        required: true
+        default: "release"
+
+      app_name:
+        description: "Nama aplikasi yang ditampilkan"
+        required: true
+
+      job_id:
+        description: "Job ID dari server (untuk referensi)"
+        required: false
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+    steps:
+      # =========================
+      # NODE.JS
+      # =========================
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # =========================
+      # DOWNLOAD ZIP
+      # =========================
+      - name: Download ZIP Guardian source
+        run: |
+          echo "=== Downloading Guardian ZIP ==="
+          echo "URL: ${{ github.event.inputs.zip_url }}"
+          echo "TAG: ${{ github.event.inputs.tag }}"
+          echo "JOB_ID: ${{ github.event.inputs.job_id }}"
+          echo "APP_NAME: ${{ github.event.inputs.app_name }}"
+
+          curl -L \
+            -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
+            -H "Accept: application/octet-stream" \
+            "${{ github.event.inputs.zip_url }}" \
+            -o project.zip \
+            -w "\n=== HTTP Status: %{http_code} ===\n=== Final URL: %{url_effective} ===\n"
+
+          echo ""
+          echo "=== File Info ==="
+          ls -lh project.zip
+          echo ""
+          echo "=== File Type ==="
+          file project.zip
+          echo ""
+          echo "=== First Bytes ==="
+          xxd project.zip | head -2
+
+      # =========================
+      # EXTRACT ZIP
+      # =========================
+      - name: Extract ZIP
+        run: |
+          echo "=== Validating ZIP ==="
+          if ! unzip -t project.zip > /dev/null 2>&1; then
+            echo "❌ File bukan ZIP valid!"
+            echo "=== Isi file ==="
+            cat project.zip
+            exit 1
+          fi
+          echo "✅ ZIP valid"
+
+          echo ""
+          echo "=== Extracting ZIP ==="
+          unzip -q project.zip -d project_raw
+
+          echo ""
+          echo "=== Isi folder project_raw ==="
+          find project_raw | head -50
+
+          echo ""
+          echo "=== Mengunci Project Dir ==="
+          SUB_DIR_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
+          FILE_COUNT=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
+          if [ "$SUB_DIR_COUNT" -eq 1 ] && [ "$FILE_COUNT" -eq 0 ]; then
+            PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
+          else
+            PROJECT_DIR="project_raw"
+          fi
+          echo "✅ Project root: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+
+      # =========================
+      # JAVA
+      # =========================
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      # =========================
+      # FLUTTER
+      # =========================
+      - name: Setup Flutter
+        uses: subosito/flutter-action@main
+        with:
+          flutter-version: "3.41.9"
+          channel: "stable"
+          cache: true
+
+      # =========================
+      # FLUTTER DOCTOR
+      # =========================
+      - name: Flutter Doctor
+        run: flutter doctor
+
+      # =========================
+      # PUB GET
+      # =========================
+      - name: Get dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          echo "=== Running flutter pub get ==="
+          if [ -f "pubspec.yaml" ]; then
+            timeout 180s flutter pub get || echo "⚠️ Gagal download package, lanjut..."
+          else
+            echo "☕ Bukan project Flutter standar, skip!"
+          fi
+
+      # =========================
+      # SETUP SIGNING KEYSTORE
+      # =========================
+      - name: Setup signing keystore
+        run: |
+          echo "=== Generating temporary release keystore ==="
+          keytool -genkey -v \
+            -keystore $GITHUB_WORKSPACE/release-key.jks \
+            -storetype JKS \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias release-key \
+            -storepass android \
+            -keypass android \
+            -dname "CN=GuardianClient, OU=Build, O=Killer, L=Jakarta, S=DKI, C=ID"
+
+          mkdir -p ${{ env.PROJECT_DIR }}/android
+          cat > ${{ env.PROJECT_DIR }}/android/key.properties <<EOF
+          storePassword=android
+          keyPassword=android
+          keyAlias=release-key
+          storeFile=$GITHUB_WORKSPACE/release-key.jks
+          EOF
+
+          echo "✅ Keystore + key.properties siap"
+
+      # =========================
+      # PATCH build.gradle — auto-inject signing
+      # =========================
+      - name: Patch build.gradle for signing
+        run: |
+          GRADLE_FILE="${{ env.PROJECT_DIR }}/android/app/build.gradle"
+          if [ ! -f "$GRADLE_FILE" ]; then
+            GRADLE_FILE="${{ env.PROJECT_DIR }}/android/app/build.gradle.kts"
+          fi
+
+          echo "=== Checking $GRADLE_FILE ==="
+          if [ ! -f "$GRADLE_FILE" ]; then
+            echo "❌ build.gradle tidak ditemukan — skip"
+            exit 0
+          fi
+
+          if grep -q "signingConfigs" "$GRADLE_FILE"; then
+            echo "✅ build.gradle sudah punya signingConfigs — skip"
+            exit 0
+          fi
+
+          echo "⚠️ Patch build.gradle otomatis..."
+          export GRADLE_FILE
+          python3 <<'PYEOF'
+import os, re
+
+gradle_file = os.environ["GRADLE_FILE"]
+with open(gradle_file, "r") as f:
+    content = f.read()
+
+props_block = """
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file('key.properties')
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+"""
+
+signing_block = """
+    signingConfigs {
+        release {
+            keyAlias keystoreProperties['keyAlias']
+            keyPassword keystoreProperties['keyPassword']
+            storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
+            storePassword keystoreProperties['storePassword']
+        }
+    }
+"""
+
+if "keystoreProperties" not in content:
+    content = props_block + "\n" + content
+
+if "signingConfigs" not in content:
+    content = re.sub(r'(\n\s*buildTypes\s*\{)', signing_block + r'\1', content, count=1)
+
+content = re.sub(
+    r'(release\s*\{[^}]*signingConfig\s+)signingConfigs\.debug',
+    r'\1signingConfigs.release',
+    content,
+    flags=re.DOTALL
+)
+
+with open(gradle_file, "w") as f:
+    f.write(content)
+
+print("✅ build.gradle patched")
+PYEOF
+
+      # =========================
+      # BUILD APK
+      # =========================
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          echo "=== Building APK ==="
+          echo "Mode: ${{ github.event.inputs.build_type }}"
+          if [ -f "pubspec.yaml" ]; then
+            echo "🔥 Flutter project — build via Flutter SDK"
+            flutter build apk --${{ github.event.inputs.build_type }}
+          else
+            echo "☕ Native Android — build via gradlew"
+            GRADLE_PATH=$(find . -name "gradlew" | head -n 1)
+            if [ -z "$GRADLE_PATH" ]; then
+              echo "❌ gradlew tidak ditemukan!"
+              exit 1
+            fi
+            GRADLE_DIR=$(dirname "$GRADLE_PATH")
+            cd "$GRADLE_DIR"
+            chmod +x gradlew
+            if [ "${{ github.event.inputs.build_type }}" = "debug" ]; then
+              ./gradlew assembleDebug
+            else
+              ./gradlew assembleRelease
+            fi
+            cd -
+          fi
+
+      # =========================
+      # CHECK APK OUTPUT
+      # =========================
+      - name: Check APK Output
+        run: |
+          echo "=== Scanning APK ==="
+          find $GITHUB_WORKSPACE -name "*.apk"
+
+          APK_FOUND=$(find $GITHUB_WORKSPACE -name "*.apk" | head -n 1)
+          if [ -z "$APK_FOUND" ]; then
+            echo "❌ APK tidak ditemukan!"
+            exit 1
+          fi
+
+          echo "✅ APK: $APK_FOUND"
+          echo "APK_FULL_PATH=$APK_FOUND" >> $GITHUB_ENV
+          ls -lh "$APK_FOUND"
+
+      # =========================
+      # CREATE RELEASE — tag: apk-<tag>
+      # =========================
+      - name: Create GitHub Release with APK
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.event.inputs.tag }}
+          name: "APK ${{ github.event.inputs.app_name }}"
+          body: |
+            Guardian Client APK
+            - app_name: `${{ github.event.inputs.app_name }}`
+            - tag: `${{ github.event.inputs.tag }}`
+            - job_id: `${{ github.event.inputs.job_id }}`
+            - build_type: `${{ github.event.inputs.build_type }}`
+          files: ${{ env.APK_FULL_PATH }}
+          prerelease: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
