@@ -169,7 +169,7 @@ jobs:
           echo "✅ Keystore + key.properties siap"
 
       # =========================
-      # PATCH build.gradle — auto-inject signing
+      # PATCH build.gradle — auto-inject signing (shell murni, tanpa Python)
       # =========================
       - name: Patch build.gradle for signing
         run: |
@@ -190,51 +190,45 @@ jobs:
           fi
 
           echo "⚠️ Patch build.gradle otomatis..."
-          export GRADLE_FILE
-          python3 <<'PYEOF'
-import os, re
 
-gradle_file = os.environ["GRADLE_FILE"]
-with open(gradle_file, "r") as f:
-    content = f.read()
+          # Sisipkan keystoreProperties di atas file
+          if ! grep -q "keystoreProperties" "$GRADLE_FILE"; then
+            {
+              echo "def keystoreProperties = new Properties()"
+              echo "def keystorePropertiesFile = rootProject.file('key.properties')"
+              echo "if (keystorePropertiesFile.exists()) {"
+              echo "    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))"
+              echo "}"
+              echo ""
+              cat "$GRADLE_FILE"
+            } > "$GRADLE_FILE.tmp"
+            mv "$GRADLE_FILE.tmp" "$GRADLE_FILE"
+          fi
 
-props_block = """
-def keystoreProperties = new Properties()
-def keystorePropertiesFile = rootProject.file('key.properties')
-if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
-}
-"""
+          # Sisipkan signingConfigs sebelum buildTypes
+          if ! grep -q "signingConfigs" "$GRADLE_FILE"; then
+            awk '
+              /buildTypes[[:space:]]*\{/ && !done {
+                print "    signingConfigs {"
+                print "        release {"
+                print "            keyAlias keystoreProperties[\"keyAlias\"]"
+                print "            keyPassword keystoreProperties[\"keyPassword\"]"
+                print "            storeFile keystoreProperties[\"storeFile\"] ? file(keystoreProperties[\"storeFile\"]) : null"
+                print "            storePassword keystoreProperties[\"storePassword\"]"
+                print "        }"
+                print "    }"
+                print ""
+                done=1
+              }
+              { print }
+            ' "$GRADLE_FILE" > "$GRADLE_FILE.tmp"
+            mv "$GRADLE_FILE.tmp" "$GRADLE_FILE"
+          fi
 
-signing_block = """
-    signingConfigs {
-        release {
-            keyAlias keystoreProperties['keyAlias']
-            keyPassword keystoreProperties['keyPassword']
-            storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
-            storePassword keystoreProperties['storePassword']
-        }
-    }
-"""
+          # Ganti signingConfigs.debug → signingConfigs.release di blok release
+          sed -i 's/signingConfigs\.debug/signingConfigs.release/g' "$GRADLE_FILE"
 
-if "keystoreProperties" not in content:
-    content = props_block + "\n" + content
-
-if "signingConfigs" not in content:
-    content = re.sub(r'(\n\s*buildTypes\s*\{)', signing_block + r'\1', content, count=1)
-
-content = re.sub(
-    r'(release\s*\{[^}]*signingConfig\s+)signingConfigs\.debug',
-    r'\1signingConfigs.release',
-    content,
-    flags=re.DOTALL
-)
-
-with open(gradle_file, "w") as f:
-    f.write(content)
-
-print("✅ build.gradle patched")
-PYEOF
+          echo "✅ build.gradle patched"
 
       # =========================
       # BUILD APK
