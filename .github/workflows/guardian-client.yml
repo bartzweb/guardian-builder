@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: "URL download ZIP source Guardian (dari release guardian-input-*)"
+        description: "URL download ZIP source Guardian"
         required: true
 
       tag:
@@ -33,17 +33,11 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
     steps:
-      # =========================
-      # NODE.JS
-      # =========================
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24"
 
-      # =========================
-      # DOWNLOAD ZIP
-      # =========================
       - name: Download ZIP Guardian source
         run: |
           echo "=== Downloading Guardian ZIP ==="
@@ -69,9 +63,6 @@ jobs:
           echo "=== First Bytes ==="
           xxd project.zip | head -2
 
-      # =========================
-      # EXTRACT ZIP
-      # =========================
       - name: Extract ZIP
         run: |
           echo "=== Validating ZIP ==="
@@ -103,18 +94,12 @@ jobs:
           echo "✅ Project root: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
 
-      # =========================
-      # JAVA
-      # =========================
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
           java-version: "17"
 
-      # =========================
-      # FLUTTER
-      # =========================
       - name: Setup Flutter
         uses: subosito/flutter-action@main
         with:
@@ -122,28 +107,16 @@ jobs:
           channel: "stable"
           cache: true
 
-      # =========================
-      # FLUTTER DOCTOR
-      # =========================
-      - name: Flutter Doctor
-        run: flutter doctor
-
-      # =========================
-      # PUB GET
-      # =========================
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           echo "=== Running flutter pub get ==="
           if [ -f "pubspec.yaml" ]; then
-            timeout 180s flutter pub get || echo "⚠️ Gagal download package, lanjut..."
+            timeout 90s flutter pub get || echo "⚠️ Gagal download package, lanjut..."
           else
             echo "☕ Bukan project Flutter standar, skip!"
           fi
 
-      # =========================
-      # SETUP SIGNING KEYSTORE
-      # =========================
       - name: Setup signing keystore
         run: |
           echo "=== Generating temporary release keystore ==="
@@ -168,9 +141,6 @@ jobs:
 
           echo "✅ Keystore + key.properties siap"
 
-      # =========================
-      # PATCH build.gradle — auto-inject signing (shell murni, tanpa Python)
-      # =========================
       - name: Patch build.gradle for signing
         run: |
           GRADLE_FILE="${{ env.PROJECT_DIR }}/android/app/build.gradle"
@@ -191,7 +161,6 @@ jobs:
 
           echo "⚠️ Patch build.gradle otomatis..."
 
-          # Sisipkan keystoreProperties di atas file
           if ! grep -q "keystoreProperties" "$GRADLE_FILE"; then
             {
               echo "def keystoreProperties = new Properties()"
@@ -205,7 +174,6 @@ jobs:
             mv "$GRADLE_FILE.tmp" "$GRADLE_FILE"
           fi
 
-          # Sisipkan signingConfigs sebelum buildTypes
           if ! grep -q "signingConfigs" "$GRADLE_FILE"; then
             awk '
               /buildTypes[[:space:]]*\{/ && !done {
@@ -225,14 +193,9 @@ jobs:
             mv "$GRADLE_FILE.tmp" "$GRADLE_FILE"
           fi
 
-          # Ganti signingConfigs.debug → signingConfigs.release di blok release
           sed -i 's/signingConfigs\.debug/signingConfigs.release/g' "$GRADLE_FILE"
-
           echo "✅ build.gradle patched"
 
-      # =========================
-      # BUILD APK
-      # =========================
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -259,9 +222,6 @@ jobs:
             cd -
           fi
 
-      # =========================
-      # CHECK APK OUTPUT
-      # =========================
       - name: Check APK Output
         run: |
           echo "=== Scanning APK ==="
@@ -277,9 +237,6 @@ jobs:
           echo "APK_FULL_PATH=$APK_FOUND" >> $GITHUB_ENV
           ls -lh "$APK_FOUND"
 
-      # =========================
-      # CREATE RELEASE — tag: apk-<tag>
-      # =========================
       - name: Create GitHub Release with APK
         if: success()
         uses: softprops/action-gh-release@v2
