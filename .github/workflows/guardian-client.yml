@@ -25,6 +25,9 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: write        # ← WAJIB agar bisa create release + upload APK
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -139,7 +142,52 @@ jobs:
           storeFile=$GITHUB_WORKSPACE/release-key.jks
           EOF
 
+          # Paksa build.gradle pakai key.properties (kalau sudah ada signingConfigs)
+          GRADLE_FILE="${{ env.PROJECT_DIR }}/android/app/build.gradle"
+          if [ -f "$GRADLE_FILE" ] && grep -q "signingConfigs" "$GRADLE_FILE"; then
+            echo "⚠️  build.gradle punya signingConfigs — patch ulang storeFile & alias"
+            sed -i "s|storeFile file(.*)|storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null|g" "$GRADLE_FILE"
+            sed -i "s|storePassword .*|storePassword keystoreProperties['storePassword']|g" "$GRADLE_FILE"
+            sed -i "s|keyAlias .*|keyAlias keystoreProperties['keyAlias']|g" "$GRADLE_FILE"
+            sed -i "s|keyPassword .*|keyPassword keystoreProperties['keyPassword']|g" "$GRADLE_FILE"
+            echo "✅ storeFile/alias/keys patched to use key.properties"
+          fi
+
           echo "✅ Keystore + key.properties siap"
+
+      - name: Patch settings.gradle for pluginManagement
+        run: |
+          SETTINGS="${{ env.PROJECT_DIR }}/android/settings.gradle"
+
+          if [ ! -f "$SETTINGS" ]; then
+            echo "❌ settings.gradle tidak ditemukan"
+            exit 1
+          fi
+
+          echo "=== settings.gradle BEFORE ==="
+          cat "$SETTINGS"
+
+          if grep -q "pluginManagement" "$SETTINGS"; then
+            echo "✅ settings.gradle sudah punya pluginManagement — skip"
+          else
+            echo "⚠️  Patch settings.gradle — tambah pluginManagement..."
+            {
+              echo "pluginManagement {"
+              echo "    repositories {"
+              echo "        google()"
+              echo "        mavenCentral()"
+              echo "        gradlePluginPortal()"
+              echo "    }"
+              echo "}"
+              echo ""
+              cat "$SETTINGS"
+            } > "$SETTINGS.tmp"
+            mv "$SETTINGS.tmp" "$SETTINGS"
+            echo "✅ settings.gradle patched"
+          fi
+
+          echo "=== settings.gradle AFTER ==="
+          cat "$SETTINGS"
 
       - name: Patch build.gradle for signing
         run: |
